@@ -32,7 +32,7 @@ codex-statusline-update rollback
 Global path/toolchain options must precede the command. For example:
 
 ```sh
-codex-statusline-update --toolchain 1.97.1 verify ~/Research/file.private-repos/codex-statusline
+codex-statusline-update --toolchain 1.99.1 verify ~/Research/file.private-repos/codex-statusline
 ```
 
 `verify` requires a complete matching official package: `bin/codex`,

@@ -6,6 +6,7 @@ use crate::app_event_sender::AppEventSender;
 use crate::bottom_pane::ChatComposer;
 use crate::bottom_pane::footer::inset_footer_hint_area;
 use pretty_assertions::assert_eq;
+use ratatui::text::Span;
 use tokio::sync::mpsc::unbounded_channel;
 
 fn composer() -> ChatComposer {
@@ -203,7 +204,16 @@ fn status_line_fields_stay_on_assigned_rows_at_every_width() {
 fn warning_notice_keeps_all_visible_status_rows_and_the_cursor_unchanged() {
     let mut composer = composer();
     composer.footer.show_warnings_key = Some(crate::key_hint::plain(KeyCode::F(2)).into());
-    composer.set_status_line(Some(Line::from("MODEL\nMIDDLE\nTOKENS").into()));
+    composer.set_status_line(Some(
+        Line::from(vec![
+            Span::raw("MODEL"),
+            Span::raw("\n"),
+            Span::raw("MIDDLE"),
+            Span::raw("\n"),
+            Span::raw("TOKENS"),
+        ])
+        .into(),
+    ));
     for separate_status_line in [false, true] {
         for height_limit in [None, Some(5), Some(4)] {
             let options = ComposerRenderOptions {

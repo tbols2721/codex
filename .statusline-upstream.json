@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "repository": "openai/codex",
-  "tag": "rust-v0.169.0",
-  "commit": "d32063f96c2dff1dc96af839b3952abb6acfeda4",
-  "version": "0.169.0"
+  "tag": "rust-v0.180.0",
+  "commit": "cc8ab2ea5654c15673ca3095fee461c88429a0c3",
+  "version": "0.180.0"
 }

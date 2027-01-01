@@ -1,4 +1,6 @@
 use crate::config::OtelExporter;
+use crate::config::StatsigMetricsSettings;
+use crate::headers_helper::HeadersHelper;
 use crate::metrics::Result;
 use crate::metrics::names::API_CALL_COUNT_METRIC;
 use crate::metrics::names::API_CALL_DURATION_METRIC;
@@ -14,13 +16,15 @@ use crate::metrics::validation::validate_tag_key;
 use crate::metrics::validation::validate_tag_value;
 use opentelemetry_sdk::metrics::InMemoryMetricExporter;
 use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 const CONVERSATION_TURN_COUNT_METRIC: &str = "codex.conversation.turn.count";
 
 // Metrics intentionally not sent through Codex's built-in Statsig route.
 // Keep this as an exact-name list so custom OTLP exporters still receive them.
-const STATSIG_DISABLED_METRICS: &[&str] = &[
+pub(super) const STATSIG_DISABLED_METRICS: &[&str] = &[
     API_CALL_COUNT_METRIC,
     API_CALL_DURATION_METRIC,
     CONVERSATION_TURN_COUNT_METRIC,
@@ -43,6 +47,7 @@ pub enum MetricsExporter {
 
 #[derive(Clone, Debug)]
 pub struct MetricsConfig {
+    pub(crate) headers_helper: Option<Arc<HeadersHelper>>,
     pub(crate) http_client_factory: codex_http_client::HttpClientFactory,
     pub(crate) environment: String,
     pub(crate) service_name: String,
@@ -50,8 +55,9 @@ pub struct MetricsConfig {
     pub(crate) exporter: MetricsExporter,
     pub(crate) export_interval: Option<Duration>,
     pub(crate) runtime_reader: bool,
-    pub(crate) statsig_disabled_metrics: &'static [&'static str],
+    pub(super) statsig_settings: Option<StatsigMetricsSettings>,
     pub(crate) default_tags: BTreeMap<String, String>,
+    pub(crate) resource_attributes: HashMap<String, String>,
 }
 
 impl MetricsConfig {
@@ -69,23 +75,25 @@ impl MetricsConfig {
         service_version: impl Into<String>,
         exporter: OtelExporter,
     ) -> Self {
-        let statsig_disabled_metrics = if matches!(exporter, OtelExporter::Statsig) {
-            STATSIG_DISABLED_METRICS
-        } else {
-            &[]
-        };
+        let environment = environment.into();
+        let statsig_settings =
+            matches!(exporter, OtelExporter::Statsig).then(|| StatsigMetricsSettings {
+                environment: environment.clone(),
+            });
         Self {
+            headers_helper: None,
             http_client_factory: codex_http_client::HttpClientFactory::new(
                 codex_http_client::OutboundProxyPolicy::ReqwestDefault,
             ),
-            environment: environment.into(),
+            environment,
             service_name: service_name.into(),
             service_version: service_version.into(),
             exporter: MetricsExporter::Otlp(exporter),
             export_interval: None,
             runtime_reader: false,
-            statsig_disabled_metrics,
+            statsig_settings,
             default_tags: BTreeMap::new(),
+            resource_attributes: HashMap::new(),
         }
     }
 
@@ -97,6 +105,7 @@ impl MetricsConfig {
         exporter: InMemoryMetricExporter,
     ) -> Self {
         Self {
+            headers_helper: None,
             http_client_factory: codex_http_client::HttpClientFactory::new(
                 codex_http_client::OutboundProxyPolicy::ReqwestDefault,
             ),
@@ -106,9 +115,22 @@ impl MetricsConfig {
             exporter: MetricsExporter::InMemory(exporter),
             export_interval: None,
             runtime_reader: false,
-            statsig_disabled_metrics: &[],
+            statsig_settings: None,
             default_tags: BTreeMap::new(),
+            resource_attributes: HashMap::new(),
         }
+    }
+
+    /// Add resource metadata for explicit OTLP destinations (or in-memory exports).
+    /// The built-in analytics exporter ignores these attributes.
+    pub fn with_resource_attributes(mut self, attributes: HashMap<String, String>) -> Self {
+        if !matches!(
+            self.exporter,
+            MetricsExporter::Otlp(OtelExporter::Statsig | OtelExporter::None)
+        ) {
+            self.resource_attributes = attributes;
+        }
+        self
     }
 
     /// Override the interval between periodic metric exports.

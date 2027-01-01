@@ -962,6 +962,7 @@ mod tests {
     use codex_protocol::models::PermissionProfile;
     use codex_protocol::openai_models::ReasoningEffort;
     use codex_protocol::protocol::ThreadHistoryMode;
+    use codex_rollout::RolloutImageMode;
     use codex_utils_absolute_path::test_support::PathExt;
     use futures::FutureExt;
     use pretty_assertions::assert_eq;
@@ -1084,6 +1085,7 @@ mod tests {
         assert_eq!(pinned_metadata.source, "cli");
         let pinned_page = store
             .list_threads(ListThreadsParams {
+                included_thread_ids: None,
                 page_size: 10,
                 cursor: None,
                 sort_key: ThreadSortKey::RecencyAt,
@@ -2303,6 +2305,7 @@ mod tests {
         assert_eq!(metadata.cwd, normalized_cwd);
         let page = store
             .list_threads(ListThreadsParams {
+                included_thread_ids: None,
                 page_size: 10,
                 cursor: None,
                 sort_key: ThreadSortKey::UpdatedAt,
@@ -2463,6 +2466,7 @@ mod tests {
             cwd: Some(std::env::current_dir().expect("cwd")),
             model_provider: "test-provider".to_string(),
             memory_mode: ThreadMemoryMode::Enabled,
+            rollout_image_mode: RolloutImageMode::Inline,
         }
     }
 

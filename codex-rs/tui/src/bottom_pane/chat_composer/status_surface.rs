@@ -1,27 +1,53 @@
 //! Separate persistent transcript context from the composer's transient hint row.
 //! Measurement, rendering, and cursor placement share the same reserved status rectangle.
 //! Shortcut help grows above the input, preserving status and close rows below it even when clipped.
-//! Configured status rows truncate independently; only explicit markers create another row.
 
 use super::*;
-
-use std::borrow::Cow;
+use crate::bottom_pane::footer::status_line_right_indicator_line;
+use ratatui::layout::Size;
 
 impl ChatComposer {
-    pub(crate) fn set_status_line(&mut self, status_line: Option<FooterContent>) -> bool {
+    pub(crate) fn status_line_area(&self) -> Rect {
+        self.footer.status_line_area.get()
+    }
+
+    pub(crate) fn status_line_content(&self) -> Option<&StatusLine> {
+        self.footer.status_line_value.as_ref()
+    }
+
+    pub(super) fn mode_indicator_line(&self, show_cycle_hint: bool) -> Option<Line<'static>> {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if let Some(vim_mode) = self.vim_mode_indicator_span() {
+            spans.push(vim_mode);
+        }
+        if let Some(indicators) = status_line_right_indicator_line(
+            self.footer.collaboration_mode_indicator,
+            self.footer.goal_status_indicator.as_ref(),
+            self.footer.ide_context_active,
+            show_cycle_hint,
+        ) {
+            if !spans.is_empty() {
+                spans.push(" | ".dim());
+            }
+            spans.extend(indicators.spans);
+        }
+        if spans.is_empty() {
+            None
+        } else {
+            Some(Line::from(spans))
+        }
+    }
+
+    pub(crate) fn set_status_line(&mut self, status_line: Option<StatusLine>) -> bool {
         if self.footer.status_line_value == status_line {
             return false;
         }
-        if matches!(status_line, Some(FooterContent::Extension { .. }))
-            || status_line
-                .as_ref()
-                .and_then(FooterContent::explicit_row_count)
-                .is_some_and(|rows| rows > 1)
-        {
+        if status_line.as_ref().is_some_and(|status| {
+            status.as_native().is_none() || status.explicit_row_count().is_some_and(|rows| rows > 1)
+        }) {
             self.effort_status_line_transition = None;
         }
-        self.footer.measured_status_line.set(None);
-        self.footer.native_status_rows.take();
+        *self.footer.labeled_status_line.get_mut() = None;
         self.footer.status_line_value = status_line;
         true
     }
@@ -42,49 +68,52 @@ impl ChatComposer {
         true
     }
 
+    pub(super) fn visible_side_conversation_context_label(&self) -> Option<&str> {
+        let label = self.footer.side_conversation_context_label.as_deref()?;
+        if !label.ends_with(" to stop & leave") {
+            return Some(label);
+        }
+        // Reconnects and handoffs own the keys. Replay-only threads still allow
+        // navigation, even though they cannot accept new turns.
+        let (without_stop, _) = label.rsplit_once(" · ")?;
+        if self.popup_active()
+            || self.footer.hint_override.is_some()
+            || self
+                .popups
+                .restricted_input_mode
+                .is_some_and(|mode| mode == RestrictedInputMode::Disconnected || mode.is_handoff())
+        {
+            if let Some((context, cycle)) = without_stop.rsplit_once(" · ")
+                && cycle.ends_with(" to cycle")
+            {
+                return Some(context);
+            }
+            return Some(without_stop);
+        }
+        // Match the empty-composer check for leaving, including uncommitted typing.
+        if !self.is_empty() || self.is_in_paste_burst() {
+            return Some(without_stop);
+        }
+        Some(label)
+    }
+
     pub(super) fn status_surface_height(
         &self,
-        width: u16,
-        available: u16,
+        mut bounds: Size,
         options: ComposerRenderOptions<'_>,
     ) -> u16 {
-        // The unfocused composer paints only the raw status, as one dim line.
-        let (available, status) = if options.unfocused {
-            let raw = self
-                .status_line_content()
-                .filter(|_| self.footer.status_line_enabled);
-            (available.min(1), raw.map(Cow::Borrowed))
-        } else {
-            (available, self.status_surface_content())
-        };
-        let bounds = inset_footer_hint_area(Rect::new(0, 0, width, available)).as_size();
-        if bounds.width == 0 || bounds.height == 0 {
-            return 0;
+        let focus = options.status_line_focus();
+        if focus == StatusLineFocus::Focused && self.active_status_transition().is_some() {
+            bounds.height = bounds.height.min(1);
         }
-        match status.as_deref() {
-            Some(FooterContent::Extension { content }) => {
-                let cache = &self.footer.measured_status_line;
-                if let Some((previous, height)) = cache.get()
-                    && previous == bounds
-                {
-                    return height;
+        self.with_status_surface_content(focus, |status| {
+            status.map_or(0, |status| {
+                if focus == StatusLineFocus::Unfocused && status.is_configured() {
+                    bounds.height = bounds.height.min(1);
                 }
-                let height = content.measure(bounds).height;
-                cache.set(Some((bounds, height)));
-                height
-            }
-            Some(FooterContent::Rows(rows)) => u16::try_from(rows.len())
-                .unwrap_or(u16::MAX)
-                .min(bounds.height),
-            Some(native) if self.active_status_transition().is_none() => {
-                self.native_status_rows(native, bounds.width).map_or_else(
-                    || u16::from(native.width() > 0),
-                    |rows| rows.height().min(bounds.height),
-                )
-            }
-            Some(line) => u16::from(line.width() > 0),
-            None => 0,
-        }
+                status.height(bounds)
+            })
+        })
     }
 
     pub(super) fn hint_footer_props(&self) -> FooterProps {
@@ -97,35 +126,47 @@ impl ChatComposer {
         props
     }
 
-    pub(super) fn status_surface_content(&self) -> Option<Cow<'_, FooterContent>> {
+    pub(super) fn with_status_surface_content<T>(
+        &self,
+        focus: StatusLineFocus,
+        use_status: impl FnOnce(Option<&StatusLine>) -> T,
+    ) -> T {
         if !self.footer.status_line_enabled {
-            return None;
+            return use_status(None);
         }
         let status = self.footer.status_line_value.as_ref();
-        if matches!(status, Some(FooterContent::Extension { .. }))
+        if status.is_some_and(|status| status.as_native().is_none())
             || self.footer.active_agent_label.is_none()
+            || focus == StatusLineFocus::Unfocused
         {
-            return status.map(Cow::Borrowed);
+            return use_status(status);
         }
         let mut props = self.footer_props();
         // The viewed agent belongs to native status even during a transient composer hint.
         props.mode = FooterMode::ComposerHasDraft;
         props.is_task_running = false;
-        passive_footer_status_line(&props).map(Cow::Owned)
+        let next = passive_footer_status_line(&props);
+        let mut labeled = self.footer.labeled_status_line.borrow_mut();
+        // Preserve wrapped rows while the effective line, including the label style, stays equal.
+        if *labeled != next {
+            *labeled = next;
+        }
+        use_status(labeled.as_ref())
     }
 
     fn active_status_transition(&self) -> Option<&EffortStatusLineTransition> {
+        if self
+            .footer
+            .status_line_value
+            .as_ref()
+            .and_then(StatusLine::explicit_row_count)
+            .is_some_and(|rows| rows > 1)
+        {
+            return None;
+        }
         self.effort_status_line_transition
             .as_ref()
-            .filter(|transition| {
-                !transition.is_finished()
-                    && self
-                        .footer
-                        .status_line_value
-                        .as_ref()
-                        .and_then(FooterContent::explicit_row_count)
-                        .is_none_or(|rows| rows <= 1)
-            })
+            .filter(|transition| !transition.is_finished())
     }
 
     pub(super) fn render_status_surface(
@@ -134,37 +175,35 @@ impl ChatComposer {
         buf: &mut Buffer,
         options: ComposerRenderOptions<'_>,
     ) {
+        self.footer.status_line_area.set(area);
         if area.is_empty() {
             return;
         }
-        if options.unfocused {
-            if let Some(content) = self.status_line_content() {
-                crate::bottom_pane::footer::render_unfocused_status(
-                    content.clone().into_hyperlink_line().line.to_string(),
-                    area,
-                    buf,
-                );
+        let focus = options.status_line_focus();
+        self.with_status_surface_content(focus, |status| {
+            if focus == StatusLineFocus::Focused
+                && let Some(transition) = self.active_status_transition()
+            {
+                let target = status.and_then(StatusLine::as_native).cloned();
+                if let Some(frame) = transition.render_line(target, area.width) {
+                    StatusLine::from(frame).render(area, buf, focus);
+                }
+                if let Some(requester) = &self.frame_requester {
+                    requester.schedule_frame_in(EFFORT_STATUS_LINE_FRAME_TICK);
+                }
+            } else if let Some(status) = status {
+                status.render(area, buf, focus);
             }
-            return;
-        }
-        let area = inset_footer_hint_area(area);
-        let line = self.status_surface_content();
-        if let Some(transition) = self.active_status_transition() {
-            if let Some(frame) = transition.render_line(
-                line.map(|line| line.into_owned().into_hyperlink_line()),
-                area.width,
-            ) {
-                FooterContent::HyperlinkLine(frame).render(area, buf);
-            }
-            if let Some(requester) = &self.frame_requester {
-                requester.schedule_frame_in(EFFORT_STATUS_LINE_FRAME_TICK);
-            }
-        } else if let Some(line) = line {
-            if let Some(rows) = self.native_status_rows(&line, area.width) {
-                rows.render(area, buf);
-            } else {
-                line.into_owned().render(area, buf);
-            }
+        });
+    }
+}
+
+impl ComposerRenderOptions<'_> {
+    fn status_line_focus(self) -> StatusLineFocus {
+        if self.unfocused {
+            StatusLineFocus::Unfocused
+        } else {
+            StatusLineFocus::Focused
         }
     }
 }

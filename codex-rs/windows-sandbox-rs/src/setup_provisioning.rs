@@ -13,6 +13,8 @@ use crate::SetupErrorCode;
 use crate::SetupErrorReport;
 use crate::SetupFailure;
 use crate::SetupRuntime;
+use crate::acl::PROFILE_LOOKUP;
+use crate::acl::UserProfile;
 use crate::acquire_sandbox_setup_lock;
 use crate::add_deny_write_ace;
 use crate::convert_string_sid_to_sid;
@@ -61,10 +63,14 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::mpsc;
+use windows::Win32::Foundation::BOOL;
+use windows::Win32::Foundation::HLOCAL as LocalAllocHandle;
+use windows::core::Owned;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::HLOCAL;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::NetworkManagement::NetManagement::UF_ACCOUNTDISABLE;
+use windows_sys::Win32::Security as security;
 use windows_sys::Win32::Security::ACL;
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::Authorization::EXPLICIT_ACCESS_W;
@@ -83,7 +89,6 @@ use windows_sys::Win32::Storage::FileSystem::DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_EXECUTE;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
-use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
@@ -129,6 +134,8 @@ struct Payload {
     #[serde(default)]
     user_profile: Option<PathBuf>,
     #[serde(default)]
+    allow_profile_listing: bool,
+    #[serde(default)]
     mode: SetupMode,
     #[serde(default, skip_serializing_if = "SetupRuntime::is_legacy")]
     runtime: SetupRuntime,
@@ -157,9 +164,10 @@ impl SetupMode {
 }
 
 #[derive(Clone, Copy)]
-enum DaclInheritance {
-    Inherited,
-    Protected,
+enum DirectoryAcl {
+    VerifyInherited,
+    ApplyInherited,
+    ApplyProtected,
 }
 
 fn log_line(log: &mut dyn Write, msg: &str) -> Result<()> {
@@ -349,7 +357,7 @@ fn lock_sandbox_dir(
     sandbox_group_access_mode: i32,
     sandbox_group_mask: u32,
     real_user_mask: u32,
-    dacl_inheritance: DaclInheritance,
+    policy: DirectoryAcl,
     setup_mode: SetupMode,
 ) -> Result<()> {
     // ProvisionOnly accepts another user's CODEX_HOME; keep its ACL mutation
@@ -358,6 +366,14 @@ fn lock_sandbox_dir(
         SetupMode::Full | SetupMode::InteractiveProvision | SetupMode::ReadAclsOnly => {
             std::fs::create_dir_all(dir)?;
             None
+        }
+        SetupMode::ProvisionOnly if matches!(policy, DirectoryAcl::VerifyInherited) => {
+            Some(open_directory_no_reparse(
+                dir,
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                DirectoryOpenDisposition::OpenExisting,
+            )?)
         }
         SetupMode::ProvisionOnly => Some(open_directory_no_reparse(
             dir,
@@ -371,10 +387,12 @@ fn lock_sandbox_dir(
     let admins_sid = resolve_sid("Administrators")?;
     let real_sid = resolve_sid(real_user)?;
     let modify = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
-    let (security_information, system_access) = match dacl_inheritance {
-        DaclInheritance::Inherited => (DACL_SECURITY_INFORMATION, modify),
+    let (security_information, system_access) = match policy {
+        DirectoryAcl::VerifyInherited | DirectoryAcl::ApplyInherited => {
+            (DACL_SECURITY_INFORMATION, modify)
+        }
         // The SYSTEM helper must be able to reapply the bin policy to existing children.
-        DaclInheritance::Protected => (
+        DirectoryAcl::ApplyProtected => (
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             modify | WRITE_DAC,
         ),
@@ -391,7 +409,7 @@ fn lock_sandbox_dir(
     ];
     unsafe {
         let mut eas: Vec<EXPLICIT_ACCESS_W> = Vec::new();
-        let mut sids: Vec<*mut c_void> = Vec::new();
+        let mut sids = Vec::new();
         for (sid_bytes, mask, access_mode) in entries.iter().map(|(s, m, a)| (s, *m, *a)) {
             let sid_str = string_from_sid_bytes(sid_bytes).map_err(anyhow::Error::msg)?;
             let sid_w = to_wide(OsStr::new(&sid_str));
@@ -402,7 +420,7 @@ fn lock_sandbox_dir(
                     GetLastError()
                 ));
             }
-            sids.push(psid);
+            sids.push(Owned::new(LocalAllocHandle(psid)));
             eas.push(EXPLICIT_ACCESS_W {
                 grfAccessPermissions: mask,
                 grfAccessMode: access_mode,
@@ -427,6 +445,17 @@ fn lock_sandbox_dir(
             return Err(anyhow::anyhow!(
                 "SetEntriesInAclW sandbox dir failed: {set}",
             ));
+        }
+        let _owned_acl = Owned::new(LocalAllocHandle(new_dacl.cast()));
+        if matches!(policy, DirectoryAcl::VerifyInherited) {
+            let handle = directory
+                .as_ref()
+                .context("verification requires a service directory handle")?;
+            anyhow::ensure!(
+                metadata_policy_matches(dir, handle, &*new_dacl)?,
+                "metadata directory permissions differ"
+            );
+            return Ok(());
         }
         let (res, api) = match directory.as_ref() {
             Some(directory) => (
@@ -460,16 +489,42 @@ fn lock_sandbox_dir(
         if res != 0 {
             return Err(anyhow::anyhow!("{api} sandbox dir failed: {res}"));
         }
-        if !new_dacl.is_null() {
-            LocalFree(new_dacl as HLOCAL);
-        }
-        for sid in sids {
-            if !sid.is_null() {
-                LocalFree(sid as HLOCAL);
-            }
-        }
     }
     Ok(())
+}
+
+// Compare complete ACEs so extra explicit permissions or a changed mask still require an update.
+fn metadata_policy_matches(
+    path: &Path,
+    directory: &impl AsRawHandle,
+    expected: &ACL,
+) -> Result<bool> {
+    unsafe fn entries(acl: &ACL) -> Result<Vec<&[u8]>> {
+        (0..u32::from(acl.AceCount))
+            .map(|index| {
+                let mut ace = std::ptr::null_mut();
+                unsafe {
+                    BOOL(security::GetAce(acl, index, &mut ace)).ok()?;
+                }
+                let size = unsafe { (*ace.cast::<security::ACE_HEADER>()).AceSize };
+                Ok(unsafe { std::slice::from_raw_parts(ace.cast(), usize::from(size)) })
+            })
+            .collect()
+    }
+    unsafe {
+        let (current, descriptor) = crate::acl::fetch_dacl_from_handle(directory, path)?;
+        let _descriptor = Owned::new(LocalAllocHandle(descriptor));
+        let Some(current) = current.as_ref() else {
+            return Ok(false);
+        };
+        let current = entries(current)?;
+        let explicit = entries(expected)?;
+        // Windows puts inherited rules after the directory's explicit policy.
+        Ok(current.starts_with(&explicit)
+            && current[explicit.len()..]
+                .iter()
+                .all(|ace| ace[1] & security::INHERITED_ACE as u8 != 0))
+    }
 }
 
 pub fn main() -> Result<()> {
@@ -658,11 +713,18 @@ fn run_read_acl_only(payload: &Payload, log: &mut dyn Write) -> Result<()> {
             return Ok(());
         }
     };
-    log_line(log, "read-acl-only mode: applying read ACLs")?;
+    grant_read_acls(&payload.read_roots, log, payload.refresh_only)
+}
+
+pub(crate) fn grant_read_acls(
+    read_roots: &[PathBuf],
+    log: &mut dyn Write,
+    fail_on_error: bool,
+) -> Result<()> {
     let sandbox_group_sid = resolve_sandbox_users_group_sid()?;
     let sandbox_group_psid = sid_bytes_to_psid(&sandbox_group_sid)?;
     let mut refresh_errors: Vec<String> = Vec::new();
-    if !payload.read_roots.is_empty() {
+    if !read_roots.is_empty() {
         let users_sid = resolve_sid("Users")?;
         let users_psid = sid_bytes_to_psid(&users_sid)?;
         let auth_sid = resolve_sid("Authenticated Users")?;
@@ -675,7 +737,7 @@ fn run_read_acl_only(payload: &Payload, log: &mut dyn Write) -> Result<()> {
             rx_psids: &rx_psids,
         };
         apply_read_acls(
-            &payload.read_roots,
+            read_roots,
             &subjects,
             log,
             &mut refresh_errors,
@@ -705,7 +767,7 @@ fn run_read_acl_only(payload: &Payload, log: &mut dyn Write) -> Result<()> {
             log,
             &format!("read ACL run completed with errors: {refresh_errors:?}"),
         )?;
-        if payload.refresh_only {
+        if fail_on_error {
             anyhow::bail!("read ACL run had errors");
         }
     }
@@ -761,18 +823,7 @@ fn provision_sandbox(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> 
     })?;
     let offline_sid_str = string_from_sid_bytes(&offline_sid).map_err(anyhow::Error::msg)?;
     configure_offline_sandbox_network(payload, &offline_sid_str, log)?;
-    let wfp_result = install_wfp_filters(
-        &payload.codex_home,
-        &payload.offline_username,
-        payload.otel.as_ref(),
-        |message| {
-            let _ = log_line(log, message);
-        },
-    );
     if repairing_disabled_accounts {
-        // Ordinary setup keeps its best-effort WFP behavior. Recovery must not reopen logons
-        // after cleanup removed protections unless restoring those protections succeeded.
-        wfp_result?;
         for username in [&payload.offline_username, &payload.online_username] {
             let flags = local_user_flags(username)?.ok_or_else(|| {
                 anyhow::anyhow!("sandbox user {username} disappeared during repair")
@@ -788,35 +839,39 @@ fn configure_offline_sandbox_network(
     offline_sid_str: &str,
     log: &mut dyn Write,
 ) -> Result<()> {
-    let proxy_allowlist_result = firewall::ensure_offline_proxy_allowlist(
-        offline_sid_str,
-        &payload.proxy_ports,
-        payload.allow_local_binding,
-        log,
-    );
-    if let Err(err) = proxy_allowlist_result {
+    let firewall_error = |action: &str, err: anyhow::Error| {
         if extract_setup_failure(&err).is_some() {
-            return Err(err);
+            return err;
         }
-        return Err(anyhow::Error::new(SetupFailure::new(
+        anyhow::Error::new(SetupFailure::new(
             SetupErrorCode::HelperFirewallRuleCreateOrAddFailed,
-            format!("ensure offline proxy allowlist failed: {err}"),
-        )));
-    }
-    let firewall_result = firewall::ensure_offline_network_blocks(offline_sid_str, log);
-    if let Err(err) = firewall_result {
-        if extract_setup_failure(&err).is_some() {
-            return Err(err);
-        }
-        return Err(anyhow::Error::new(SetupFailure::new(
-            SetupErrorCode::HelperFirewallRuleCreateOrAddFailed,
-            format!("ensure offline network blocks failed: {err}"),
-        )));
-    }
-    Ok(())
+            format!("{action} failed: {err}"),
+        ))
+    };
+    let blocked_tcp = (!payload.allow_local_binding)
+        .then(|| firewall::blocked_loopback_tcp_ranges(&payload.proxy_ports));
+    firewall::ensure_offline_proxy_allowlist(offline_sid_str, blocked_tcp.as_deref(), log)
+        .map_err(|err| firewall_error("ensure offline proxy allowlist", err))?;
+    firewall::ensure_offline_network_blocks(offline_sid_str, log)
+        .map_err(|err| firewall_error("ensure offline network blocks", err))?;
+    // Windows can permit AppContainer loopback before it evaluates Defender's block.
+    // Do not publish a marker or re-enable accounts unless the WFP policy committed.
+    install_wfp_filters(
+        &payload.offline_username,
+        blocked_tcp.as_deref(),
+        payload.otel.as_ref(),
+        |message| {
+            let _ = log_line(log, message);
+        },
+    )
+    .map_err(|err| firewall_error("install sandbox WFP filters", err))
 }
 
-fn lock_persistent_sandbox_dirs(payload: &Payload, sandbox_group_sid: &[u8]) -> Result<()> {
+fn persistent_directory_policy(
+    payload: &Payload,
+    sandbox_group_sid: &[u8],
+    policy: DirectoryAcl,
+) -> Result<()> {
     lock_sandbox_dir(
         &sandbox_dir(&payload.codex_home),
         &payload.real_user,
@@ -824,7 +879,7 @@ fn lock_persistent_sandbox_dirs(payload: &Payload, sandbox_group_sid: &[u8]) -> 
         GRANT_ACCESS,
         FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
         FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
-        DaclInheritance::Inherited,
+        policy,
         payload.mode,
     )
     .map_err(|err| {
@@ -843,7 +898,7 @@ fn lock_persistent_sandbox_dirs(payload: &Payload, sandbox_group_sid: &[u8]) -> 
         DENY_ACCESS,
         FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
         FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
-        DaclInheritance::Inherited,
+        policy,
         payload.mode,
     )
     .map_err(|err| {
@@ -855,6 +910,18 @@ fn lock_persistent_sandbox_dirs(payload: &Payload, sandbox_group_sid: &[u8]) -> 
             ),
         ))
     })?;
+    Ok(())
+}
+
+fn lock_persistent_sandbox_dirs(payload: &Payload, sandbox_group_sid: &[u8]) -> Result<()> {
+    // Only a complete match can skip both writes. On a mismatch the original write checks run in order.
+    let configured = payload.mode == SetupMode::ProvisionOnly
+        && payload.runtime == SetupRuntime::Registered
+        && persistent_directory_policy(payload, sandbox_group_sid, DirectoryAcl::VerifyInherited)
+            .is_ok();
+    if !configured {
+        persistent_directory_policy(payload, sandbox_group_sid, DirectoryAcl::ApplyInherited)?;
+    }
     let legacy_users = sandbox_dir(&payload.codex_home).join("sandbox_users.json");
     if legacy_users.exists() {
         let _ = std::fs::remove_file(&legacy_users);
@@ -874,7 +941,7 @@ fn lock_sandbox_bin_dir(payload: &Payload, sandbox_group_sid: &[u8]) -> Result<(
         GRANT_ACCESS,
         FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
         FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | WRITE_DAC,
-        DaclInheritance::Protected,
+        DirectoryAcl::ApplyProtected,
         payload.mode,
     )
     .map_err(|err| {
@@ -902,6 +969,27 @@ fn run_provision_only(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) ->
     lock_persistent_sandbox_dirs(payload, &sandbox_group_sid)?;
     log_note("setup provisioning binary completed", Some(sbx_dir));
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProfileAccess {
+    RevokeListing,
+    AttributesOnly,
+    Lookup,
+}
+
+impl Payload {
+    fn profile_access(&self, profile: &Path) -> ProfileAccess {
+        let cwd = self.command_cwd.as_os_str().to_ascii_lowercase();
+        if !Path::new(&cwd).starts_with(profile.as_os_str().to_ascii_lowercase()) {
+            ProfileAccess::RevokeListing
+        } else if self.allow_profile_listing && self.deny_read_paths.is_empty() {
+            ProfileAccess::Lookup
+        } else {
+            // Listing would disclose the names of denied children.
+            ProfileAccess::AttributesOnly
+        }
+    }
 }
 
 fn run_setup_full(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Result<()> {
@@ -949,24 +1037,13 @@ fn run_setup_full(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Res
     if let Some(user_profile) = payload.user_profile.as_deref()
         && user_profile.is_absolute()
     {
-        let mut cwd_components = payload.command_cwd.components();
-        let cwd_is_under_profile = user_profile.components().all(|profile_component| {
-            cwd_components.next().is_some_and(|cwd_component| {
-                cwd_component
-                    .as_os_str()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&profile_component.as_os_str().to_string_lossy())
-            })
-        });
-        if cwd_is_under_profile {
-            match unsafe {
-                ensure_allow_mask_aces_with_inheritance(
-                    user_profile,
-                    &[sandbox_group_psid],
-                    FILE_READ_ATTRIBUTES,
-                    /*inheritance*/ 0,
-                )
-            } {
+        let access = payload.profile_access(user_profile);
+        let list = access == ProfileAccess::Lookup;
+        let profile = UserProfile::open(user_profile);
+        if let Ok(profile) = &profile
+            && access != ProfileAccess::RevokeListing
+        {
+            match unsafe { profile.grant_attributes(sandbox_group_psid) } {
                 Ok(true) => {
                     log_line(
                         log,
@@ -986,6 +1063,24 @@ fn run_setup_full(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Res
                         ),
                     )?;
                 }
+            }
+        }
+        match profile {
+            Ok(profile) => unsafe { profile.set_listing(sandbox_group_psid, list) }?,
+            Err(err) => {
+                // A new grant is optional, but an existing grant must be revoked.
+                if !list
+                    && path_mask_allows(
+                        user_profile,
+                        &[sandbox_group_psid],
+                        PROFILE_LOOKUP,
+                        /*require_all_bits*/ true,
+                    )?
+                {
+                    return Err(err);
+                }
+                let name = user_profile.display();
+                log_line(log, &format!("failed to open profile {name}: {err:#}"))?;
             }
         }
     }
@@ -1226,6 +1321,7 @@ mod registered_tests;
 #[cfg(test)]
 mod tests {
     use super::Payload;
+    use super::ProfileAccess;
     use super::SETUP_VERSION;
     use super::WRITE_ROOT_ALLOW_MASK;
     use super::convert_string_sid_to_sid;
@@ -1263,6 +1359,21 @@ mod tests {
         let payload: Payload = serde_json::from_value(payload_json()).expect("payload");
 
         assert_eq!(payload.otel, None);
+    }
+
+    #[test]
+    fn profile_access_tracks_policy_and_working_directory() {
+        let mut payload: Payload = serde_json::from_value(payload_json()).unwrap();
+        let home = std::path::Path::new(r"C:\Users\Alice");
+        payload.command_cwd = r"C:\Users\alice\project".into();
+        assert_eq!(payload.profile_access(home), ProfileAccess::AttributesOnly);
+        payload.allow_profile_listing = true;
+        assert_eq!(payload.profile_access(home), ProfileAccess::Lookup);
+        payload.deny_read_paths.push(home.join("private"));
+        assert_eq!(payload.profile_access(home), ProfileAccess::AttributesOnly);
+        payload.deny_read_paths.clear();
+        payload.command_cwd = r"C:\Users\Alice2".into();
+        assert_eq!(payload.profile_access(home), ProfileAccess::RevokeListing);
     }
 
     #[test]

@@ -32,12 +32,14 @@ use strum_macros::EnumString;
 
 use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
+use crate::backend_id::BackendId;
 use crate::bottom_pane::CancellationEvent;
 use crate::bottom_pane::bottom_pane_view::BottomPaneView;
 use crate::bottom_pane::multi_select_picker::MultiSelectItem;
 use crate::bottom_pane::multi_select_picker::MultiSelectPicker;
 use crate::bottom_pane::status_surface_preview::StatusSurfacePreviewData;
 use crate::bottom_pane::status_surface_preview::StatusSurfacePreviewItem;
+use crate::key_hint::KeyBinding;
 use crate::keymap::ListKeymap;
 use crate::render::renderable::Renderable;
 
@@ -172,6 +174,13 @@ pub(crate) enum StatusLineItem {
     Provider,
 }
 
+impl serde::Serialize for StatusLineItem {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Display emits the canonical config ID even when the item was parsed from an alias.
+        serializer.collect_str(self)
+    }
+}
+
 impl StatusLineItem {
     /// User-visible description shown in the popup.
     pub(crate) fn description(self) -> &'static str {
@@ -281,6 +290,14 @@ impl StatusLineItem {
     }
 }
 
+pub(crate) enum StatuslineProviderActions {
+    Hidden,
+    CreateAndChoose {
+        backend: Option<BackendId>,
+        thread_id: Option<codex_protocol::ThreadId>,
+    },
+}
+
 /// Interactive view for configuring which items appear in the status line.
 ///
 /// Wraps a [`MultiSelectPicker`] with status-line-specific behavior:
@@ -296,6 +313,8 @@ pub(crate) struct StatusLineSetupView {
 }
 
 impl StatusLineSetupView {
+    pub(crate) const VIEW_ID: &'static str = "status-line-setup";
+
     /// Creates a new status line setup view.
     ///
     /// # Arguments
@@ -311,6 +330,7 @@ impl StatusLineSetupView {
     pub(crate) fn new(
         status_line_items: Option<&[String]>,
         use_theme_colors: bool,
+        providers: StatuslineProviderActions,
         preview_data: StatusSurfacePreviewData,
         app_event_tx: AppEventSender,
         list_keymap: ListKeymap,
@@ -328,14 +348,39 @@ impl StatusLineSetupView {
         };
         let mut used_ids = HashSet::new();
         let mut next_line_break_id = 0;
-        let mut items = vec![MultiSelectItem {
+        let mut items = Vec::new();
+        if let StatuslineProviderActions::CreateAndChoose { backend, thread_id } = providers {
+            items.push(MultiSelectItem {
+                name: "Choose a status line provider".into(),
+                orderable: false,
+                on_activate: Some(Box::new(|tx, key| {
+                    tx.send(AppEvent::OpenStatuslinePicker(key))
+                })),
+                ..Default::default()
+            });
+            items.push(MultiSelectItem {
+                name: "Create a custom status line".into(),
+                orderable: false,
+                section_break_after: true,
+                on_activate: Some(Box::new(move |tx, key| {
+                    tx.send(AppEvent::CreateCustomStatusline {
+                        backend,
+                        thread_id,
+                        key,
+                    })
+                })),
+                ..Default::default()
+            });
+        }
+        items.push(MultiSelectItem {
             id: STATUS_LINE_USE_THEME_COLORS_ITEM_ID.to_string(),
             name: "Use theme colors".to_string(),
             description: Some("Apply colors from the active /theme".to_string()),
             enabled: use_theme_colors,
             orderable: false,
             section_break_after: true,
-        }];
+            on_activate: None,
+        });
 
         if let Some(selected_items) = status_line_items.as_ref() {
             for id in *selected_items {
@@ -381,13 +426,15 @@ impl StatusLineSetupView {
                 let use_theme_colors = items
                     .iter()
                     .any(|item| item.id == STATUS_LINE_USE_THEME_COLORS_ITEM_ID && item.enabled);
-                preview_data.status_line_for_items(
-                    items
-                        .iter()
-                        .filter(|item| item.enabled)
-                        .filter_map(|item| Self::picker_item(&item.id)),
-                    use_theme_colors,
-                )
+                preview_data
+                    .status_line_for_items(
+                        items
+                            .iter()
+                            .filter(|item| item.enabled)
+                            .filter_map(|item| Self::picker_item(&item.id)),
+                        use_theme_colors,
+                    )
+                    .map(crate::bottom_pane::StatusLine::configured)
             })
             .on_confirm(|ids, app_event| {
                 let use_theme_colors = ids
@@ -446,11 +493,16 @@ impl StatusLineSetupView {
             enabled,
             orderable: true,
             section_break_after: false,
+            on_activate: None,
         }
     }
 }
 
 impl BottomPaneView for StatusLineSetupView {
+    fn view_id(&self) -> Option<&'static str> {
+        Some(Self::VIEW_ID)
+    }
+
     fn keymap_contexts(&self) -> crate::keymap::KeymapContextSet {
         crate::keymap::KeymapContextSet::new(crate::keymap::KeymapContext::List)
     }
@@ -460,6 +512,14 @@ impl BottomPaneView for StatusLineSetupView {
     }
 
     fn handle_key_event(&mut self, key_event: crossterm::event::KeyEvent) {
+        self.handle_key_event_with_activation_key(key_event, None);
+    }
+
+    fn handle_key_event_with_activation_key(
+        &mut self,
+        key_event: crossterm::event::KeyEvent,
+        activation_key: Option<KeyBinding>,
+    ) {
         if self.add_row_shortcut
             && crate::key_hint::alt(crossterm::event::KeyCode::Enter).is_press(key_event)
         {
@@ -470,11 +530,13 @@ impl BottomPaneView for StatusLineSetupView {
                 enabled: true,
                 orderable: true,
                 section_break_after: false,
+                on_activate: None,
             });
             self.next_line_break_id += 1;
             return;
         }
-        self.picker.handle_key_event(key_event);
+        self.picker
+            .handle_key_event_with_activation_key(key_event, activation_key);
     }
 
     fn is_complete(&self) -> bool {
@@ -501,11 +563,9 @@ impl Renderable for StatusLineSetupView {
 mod tests {
     use super::*;
     use crate::app_event_sender::AppEventSender;
-    use crate::bottom_pane::footer_content::FooterContent;
+    use crate::bottom_pane::multi_select_picker::tests::render_lines;
     use insta::assert_snapshot;
     use pretty_assertions::assert_eq;
-    use ratatui::buffer::Buffer;
-    use ratatui::layout::Rect;
     use tokio::sync::mpsc::unbounded_channel;
 
     use crate::app_event::AppEvent;
@@ -521,6 +581,7 @@ mod tests {
         let mut view = StatusLineSetupView::new(
             Some(&ids),
             true,
+            StatuslineProviderActions::Hidden,
             StatusSurfacePreviewData::default(),
             AppEventSender::new(tx),
             keymap,
@@ -550,6 +611,7 @@ mod tests {
         let mut view = StatusLineSetupView::new(
             Some(&ids),
             true,
+            StatuslineProviderActions::Hidden,
             StatusSurfacePreviewData::default(),
             AppEventSender::new(tx),
             keymap,
@@ -590,6 +652,7 @@ mod tests {
         let mut view = StatusLineSetupView::new(
             Some(&ids),
             true,
+            StatuslineProviderActions::Hidden,
             StatusSurfacePreviewData::default(),
             AppEventSender::new(tx),
             crate::keymap::RuntimeKeymap::defaults().list,
@@ -612,6 +675,7 @@ mod tests {
         let mut view = StatusLineSetupView::new(
             Some(&ids),
             true,
+            StatuslineProviderActions::Hidden,
             StatusSurfacePreviewData::default(),
             AppEventSender::new(tx),
             crate::keymap::RuntimeKeymap::defaults().list,
@@ -649,12 +713,32 @@ mod tests {
                 false,
             )
             .unwrap();
-        let rows = line.into_rows();
+        let rows = crate::bottom_pane::status_line::explicit_rows(&line);
         assert_eq!(
             rows.into_iter()
-                .map(|row| row.into_hyperlink_line().line.to_string())
+                .map(|row| row.line.to_string())
                 .collect::<Vec<_>>(),
             vec!["MODEL-A", "DIR-B"]
+        );
+    }
+
+    #[test]
+    fn configured_aliases_keep_their_first_position() {
+        let configured = ["project", "model-name", "project-name", "invalid"].map(str::to_string);
+        let rows = StatusSurfacePreviewData::default().picker_items(
+            Some(&configured),
+            StatusLineItem::description,
+            |item| Some(item.preview_item()),
+        );
+        let enabled = rows
+            .iter()
+            .filter(|row| row.enabled)
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(enabled, ["project-name", "model"]);
+        assert_eq!(
+            rows.iter().filter(|row| row.id == "project-name").count(),
+            1
         );
     }
 
@@ -772,89 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_uses_runtime_values() {
-        let preview_data = StatusSurfacePreviewData::from_iter([
-            (
-                StatusLineItem::ModelName.preview_item(),
-                "gpt-5".to_string(),
-            ),
-            (
-                StatusLineItem::CurrentDir.preview_item(),
-                "/repo".to_string(),
-            ),
-        ]);
-        let items = [
-            MultiSelectItem {
-                id: StatusLineItem::ModelName.to_string(),
-                name: String::new(),
-                description: None,
-                enabled: true,
-                orderable: true,
-                section_break_after: false,
-            },
-            MultiSelectItem {
-                id: StatusLineItem::CurrentDir.to_string(),
-                name: String::new(),
-                description: None,
-                enabled: true,
-                orderable: true,
-                section_break_after: false,
-            },
-        ];
-
-        assert_eq!(
-            line_text(
-                preview_data.status_line_for_items(
-                    items
-                        .iter()
-                        .filter_map(|item| item.id.parse::<StatusLineItem>().ok()),
-                    /*use_theme_colors*/ true,
-                )
-            ),
-            Some("gpt-5 · /repo".to_string())
-        );
-    }
-
-    #[test]
-    fn preview_uses_placeholders_when_runtime_values_are_missing() {
-        let preview_data = StatusSurfacePreviewData::from_iter([(
-            StatusSurfacePreviewItem::Model,
-            "gpt-5".to_string(),
-        )]);
-        let items = [
-            MultiSelectItem {
-                id: StatusLineItem::ModelName.to_string(),
-                name: String::new(),
-                description: None,
-                enabled: true,
-                orderable: true,
-                section_break_after: false,
-            },
-            MultiSelectItem {
-                id: StatusLineItem::GitBranch.to_string(),
-                name: String::new(),
-                description: None,
-                enabled: true,
-                orderable: true,
-                section_break_after: false,
-            },
-        ];
-
-        assert_eq!(
-            line_text(
-                preview_data.status_line_for_items(
-                    items
-                        .iter()
-                        .filter_map(|item| item.id.parse::<StatusLineItem>().ok()),
-                    /*use_theme_colors*/ true,
-                )
-            ),
-            Some("gpt-5 · feat/awesome-feature".to_string())
-        );
-    }
-
-    #[test]
-    fn preview_includes_thread_title() {
+    fn preview_fills_missing_runtime_values_with_placeholders() {
         let preview_data = StatusSurfacePreviewData::from_iter([
             (
                 StatusLineItem::ModelName.preview_item(),
@@ -865,35 +867,17 @@ mod tests {
                 "Roadmap cleanup".to_string(),
             ),
         ]);
-        let items = [
-            MultiSelectItem {
-                id: StatusLineItem::ModelName.to_string(),
-                name: String::new(),
-                description: None,
-                enabled: true,
-                orderable: true,
-                section_break_after: false,
-            },
-            MultiSelectItem {
-                id: StatusLineItem::ThreadTitle.to_string(),
-                name: String::new(),
-                description: None,
-                enabled: true,
-                orderable: true,
-                section_break_after: false,
-            },
-        ];
-
+        let preview = preview_data.status_line_for_items(
+            [
+                StatusLineItem::ModelName,
+                StatusLineItem::GitBranch,
+                StatusLineItem::ThreadTitle,
+            ],
+            /*use_theme_colors*/ true,
+        );
         assert_eq!(
-            line_text(
-                preview_data.status_line_for_items(
-                    items
-                        .iter()
-                        .filter_map(|item| item.id.parse::<StatusLineItem>().ok()),
-                    /*use_theme_colors*/ true,
-                )
-            ),
-            Some("gpt-5 · Roadmap cleanup".to_string())
+            preview.unwrap().line.to_string(),
+            "gpt-5 · feat/awesome-feature · Roadmap cleanup"
         );
     }
 
@@ -910,9 +894,10 @@ mod tests {
             let mut view = StatusLineSetupView::new(
                 Some(&[StatusLineItem::PullRequestNumber.to_string()]),
                 use_theme_colors,
+                StatuslineProviderActions::Hidden,
                 preview,
                 AppEventSender::new(tx),
-                crate::keymap::RuntimeKeymap::defaults().list,
+                crate::keymap::RuntimeKeymap::default_list(),
             );
             let output = render_lines(&view, /*width*/ 80);
             assert!(output.contains(&crate::terminal_hyperlinks::osc8_hyperlink(url, "P")));
@@ -934,6 +919,7 @@ mod tests {
                 StatusLineItem::GitBranch.to_string(),
             ]),
             /*use_theme_colors*/ true,
+            StatuslineProviderActions::Hidden,
             StatusSurfacePreviewData::from_iter([
                 (
                     StatusLineItem::ModelName.preview_item(),
@@ -953,7 +939,7 @@ mod tests {
                 ),
             ]),
             AppEventSender::new(tx_raw),
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
 
         assert_snapshot!(render_lines(&view, /*width*/ 72));
@@ -968,6 +954,7 @@ mod tests {
                 StatusLineItem::EstimatedThreadCost.to_string(),
             ]),
             /*use_theme_colors*/ true,
+            StatuslineProviderActions::Hidden,
             StatusSurfacePreviewData::from_iter([
                 (
                     StatusLineItem::ThreadCredits.preview_item(),
@@ -979,7 +966,7 @@ mod tests {
                 ),
             ]),
             AppEventSender::new(tx_raw),
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
 
         assert_snapshot!(render_lines(&view, /*width*/ 100));
@@ -994,6 +981,7 @@ mod tests {
                 StatusLineItem::CurrentDir.to_string(),
             ]),
             /*use_theme_colors*/ true,
+            StatuslineProviderActions::Hidden,
             StatusSurfacePreviewData::from_iter([
                 (
                     StatusLineItem::Hostname.preview_item(),
@@ -1005,7 +993,7 @@ mod tests {
                 ),
             ]),
             AppEventSender::new(tx_raw),
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
 
         assert_snapshot!(
@@ -1015,32 +1003,5 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-    }
-
-    fn render_lines(view: &StatusLineSetupView, width: u16) -> String {
-        let height = view.desired_height(width);
-        let area = Rect::new(0, 0, width, height);
-        let mut buf = Buffer::empty(area);
-        view.render(area, &mut buf);
-
-        (0..area.height)
-            .map(|row| {
-                let mut line = String::new();
-                for col in 0..area.width {
-                    let symbol = buf[(area.x + col, area.y + row)].symbol();
-                    if symbol.is_empty() {
-                        line.push(' ');
-                    } else {
-                        line.push_str(symbol);
-                    }
-                }
-                line
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn line_text(content: Option<FooterContent>) -> Option<String> {
-        content.map(|content| content.into_hyperlink_line().line.to_string())
     }
 }

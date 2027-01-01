@@ -258,7 +258,7 @@ def verify(args):
         raise Stop("The official package is missing its matching code-mode host.")
     cargo = ["cargo", f"+{args.toolchain}"]
     git(candidate, "diff", "--check", f"{base['commit']}..HEAD", "--", ".", ":(exclude)**/*.snap")
-    for test_filter in ("status_line", "status_surface::tests", "multi_select_picker::tests", "bottom_pane::footer::tests", "footer_content::tests", "footer_state::tests"):
+    for test_filter in ("status_line", "status_surface::tests", "multi_select_picker::tests", "bottom_pane::footer::tests", "bottom_pane::status_line::tests", "footer_state::tests"):
         run(*cargo, "test", "--quiet", "-p", "codex-tui", "--lib", test_filter,
             "--locked", "--target-dir", args.target, cwd=candidate / "codex-rs")
     run(*cargo, "build", "--quiet", "-p", "codex-cli", "--bin", "codex", "--locked",
@@ -414,7 +414,7 @@ def main():
     parser.add_argument("--state", type=Path, default=Path.home() / ".codex/statusline-maintenance")
     parser.add_argument("--packages", type=Path, default=Path.home() / ".local/lib/codex-statusline")
     parser.add_argument("--target", type=Path, default=Path("/tmp/codex-multiline-target"))
-    parser.add_argument("--toolchain", default="1.97.1", help="installed Rust toolchain; update if a release requires it")
+    parser.add_argument("--toolchain", default="1.99.1", help="installed Rust toolchain; update if a release requires it")
     parser.add_argument("--profile", default="statusline-trial", help="personal profile to protect during tests")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check").set_defaults(action=check)

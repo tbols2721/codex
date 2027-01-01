@@ -113,17 +113,6 @@ impl HyperlinkLine {
         self.mark_cells(area, buf);
     }
 
-    /// Reserve the last visible grapheme for an unlinked overflow marker.
-    pub(crate) fn render_with_ellipsis(mut self, area: Rect, buf: &mut Buffer) {
-        if area.is_empty() {
-            return;
-        }
-        self.line =
-            crate::line_truncation::truncate_line_with_ellipsis(self.line, usize::from(area.width));
-        self.clip_hyperlinks_to_width(self.width().saturating_sub(1));
-        self.render_fitted(area, buf);
-    }
-
     fn mark_cells(&self, area: Rect, buf: &mut Buffer) {
         if area.is_empty() {
             return;
@@ -145,6 +134,9 @@ impl HyperlinkLine {
 
 /// Mark the painted graphemes in one row with an already validated terminal destination.
 pub(crate) fn mark_hyperlink_cells(buf: &mut Buffer, row: Rect, destination: &str) {
+    if destination.len() > super::MAX_HYPERLINK_DESTINATION_BYTES {
+        return;
+    }
     let mut x = row.left();
     while x < row.right() {
         let cell = &mut buf[(x, row.y)];

@@ -3,18 +3,18 @@ source: tui/src/chatwidget/tests/status_surface_previews.rs
 expression: status_line_popup_snapshot(&mut chat)
 ---
   Configure Status Line
-  Choose fields and rows. Move Start next line between fields. Alt+Enter adds a line.
+  Select which items to display in the status line.
 
   Type to search
 
-› [x] Use theme colors      Apply colors from the active /theme
+› Choose a status line provider
+  Create a custom status line
   ───────────────────────
-  [x] project-name          Project name (omitted when unavailable)
-  [x] git-branch            Current Git branch (omitted when unavailable)
-  [x] thread-title          Current thread title, or thread identifier when unnamed
-  [ ] Start next line       Start the next line; move fields before or after this marker
-  [ ] model                 Current model name
-  [ ] model-with-reasoning  Current model name with reasoning level
+  [x] Use theme colors           Apply colors from the active /theme
+  ───────────────────────
+  [x] project-name               Project name (omitted when unavailable)
+  [x] git-branch                 Current Git branch (omitted when unavailable)
+  [x] thread-title               Current thread title, or thread identifier when unnamed
 ↓
   preview-live-root · feature/live-preview-branch · Live preview thread
-  space toggle · ←/→ reorder · enter save · esc cancel
+  enter select · esc back
