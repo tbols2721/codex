@@ -258,9 +258,15 @@ def verify(args):
         raise Stop("The official package is missing its matching code-mode host.")
     cargo = ["cargo", f"+{args.toolchain}"]
     git(candidate, "diff", "--check", f"{base['commit']}..HEAD", "--", ".", ":(exclude)**/*.snap")
-    for test_filter in ("status_line", "status_surface::tests", "multi_select_picker::tests", "bottom_pane::footer::tests", "bottom_pane::status_line::tests", "footer_state::tests"):
+    # Match the upstream Rust CI test-thread stack for the large TUI fixtures.
+    test_env = dict(os.environ)
+    test_env.setdefault("RUST_MIN_STACK", "8388608")
+    for test_filter in ("status_line", "status_surface::tests", "multi_select_picker::tests",
+                        "bottom_pane::footer::tests", "bottom_pane::status_line::tests",
+                        "footer_state::tests", "ui_extensions_reference_in_statusline_skill",
+                        "status_surface_command_tests"):
         run(*cargo, "test", "--quiet", "-p", "codex-tui", "--lib", test_filter,
-            "--locked", "--target-dir", args.target, cwd=candidate / "codex-rs")
+            "--locked", "--target-dir", args.target, cwd=candidate / "codex-rs", env=test_env)
     run(*cargo, "build", "--quiet", "-p", "codex-cli", "--bin", "codex", "--locked",
         "--target-dir", args.target, cwd=candidate / "codex-rs")
     clean(candidate)

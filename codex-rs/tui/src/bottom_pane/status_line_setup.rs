@@ -576,7 +576,7 @@ mod tests {
 
         let (tx, mut rx) = unbounded_channel();
         let ids = ["model", "line-break", "current-dir"].map(str::to_string);
-        let mut keymap = crate::keymap::RuntimeKeymap::defaults().list;
+        let mut keymap = crate::keymap::RuntimeKeymap::default_list();
         keymap.accept = vec![crate::key_hint::alt(KeyCode::Enter)];
         let mut view = StatusLineSetupView::new(
             Some(&ids),
@@ -606,7 +606,7 @@ mod tests {
 
         let (tx, mut rx) = unbounded_channel();
         let ids = ["model", "line-break", "current-dir"].map(str::to_string);
-        let mut keymap = crate::keymap::RuntimeKeymap::defaults().list;
+        let mut keymap = crate::keymap::RuntimeKeymap::default_list();
         keymap.accept = vec![crate::key_hint::alt(KeyCode::Enter)];
         let mut view = StatusLineSetupView::new(
             Some(&ids),
@@ -655,7 +655,7 @@ mod tests {
             StatuslineProviderActions::Hidden,
             StatusSurfacePreviewData::default(),
             AppEventSender::new(tx),
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
         view.handle_key_event(crossterm::event::KeyCode::Enter.into());
         let AppEvent::StatusLineSetup { items, .. } = rx.try_recv().unwrap() else {
@@ -678,7 +678,7 @@ mod tests {
             StatuslineProviderActions::Hidden,
             StatusSurfacePreviewData::default(),
             AppEventSender::new(tx),
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
         view.handle_key_event(KeyCode::Down.into());
         view.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
